@@ -1,389 +1,237 @@
-'use strict';
+(() => {
+  "use strict";
 
-const MAX_SIDE = 1e75;
-const MIN_SIDE = 1e-75;
-const INTEGER_RADICAND_LIMIT = 1e8;
-const RELATIVE_EPSILON = 1e-12;
-const SVG_NS = 'http://www.w3.org/2000/svg';
+  const $ = (id) => document.getElementById(id);
+  const fields = ["sideA", "sideB", "sideC"];
+  const MAX_SIDE = 1e75;
+  const MIN_SIDE = 1e-75;
+  const SVG_NS = "http://www.w3.org/2000/svg";
 
-const elements = {};
+  function persianDigits(value) {
+    return String(value).replace(/\d/g, d => "۰۱۲۳۴۵۶۷۸۹"[Number(d)]);
+  }
 
-document.addEventListener('DOMContentLoaded', () => {
-  elements.sideA = document.getElementById('sideA');
-  elements.sideB = document.getElementById('sideB');
-  elements.sideC = document.getElementById('sideC');
-  elements.errorBox = document.getElementById('errorBox');
-  elements.resultArea = document.getElementById('resultArea');
-  elements.triangleSvg = document.getElementById('triangleSvg');
-  elements.triangleType = document.getElementById('triangleType');
-  elements.summaryS = document.getElementById('summaryS');
-  elements.summaryArea = document.getElementById('summaryArea');
-  elements.stepsContainer = document.getElementById('stepsContainer');
+  function fmt(value, digits = 6) {
+    if (!Number.isFinite(value)) return "—";
+    if (value === 0) return "۰";
+    const abs = Math.abs(value);
+    let out;
+    if (abs >= 1e9 || abs < 1e-6) out = value.toExponential(4);
+    else out = Number(value.toPrecision(digits)).toString();
+    return persianDigits(out);
+  }
 
-  document.getElementById('calculateBtn').addEventListener('click', calculateHeron);
-  document.getElementById('clearBtn').addEventListener('click', clearForm);
+  function readSides() {
+    return fields.map(id => {
+      const raw = $(id).value.trim();
+      return raw === "" ? NaN : Number(raw);
+    });
+  }
 
-  document.querySelectorAll('[data-example]').forEach((button) => {
-    button.addEventListener('click', () => {
-      const values = button.dataset.example.split(',').map(Number);
-      setExample(...values);
+  function showError(message) {
+    $("errorBox").textContent = message;
+    $("errorBox").hidden = false;
+    $("resultArea").hidden = true;
+  }
+
+  function hideError() {
+    $("errorBox").textContent = "";
+    $("errorBox").hidden = true;
+  }
+
+  function validateSides(values) {
+    if (values.some(v => !Number.isFinite(v) || v <= 0)) {
+      return "لطفاً برای هر سه ضلع، عددی مثبت و معتبر وارد کنید.";
+    }
+    if (values.some(v => v < MIN_SIDE || v > MAX_SIDE)) {
+      return "برای پایداری محاسبات، طول هر ضلع باید بین ۱۰⁻⁷⁵ و ۱۰⁷⁵ باشد.";
+    }
+    const [x, y, z] = [...values].sort((m, n) => m - n);
+    // مقایسه نرمال‌شده از سرریز و خطای جمع اعداد بسیار بزرگ جلوگیری می‌کند.
+    const nx = x / z, ny = y / z;
+    if (!(nx + ny > 1)) return "با این سه عدد مثلث تشکیل نمی‌شود؛ مجموع طول هر دو ضلع باید از ضلع سوم بزرگ‌تر باشد.";
+    return "";
+  }
+
+  function classify(a, b, c) {
+    const sides = [a, b, c].sort((x, y) => x - y);
+    const scale = sides[2];
+    const [x, y, z] = sides.map(v => v / scale);
+    const tol = 1e-10;
+    let angle = "حادّالزاویه";
+    const relation = x*x + y*y - z*z;
+    if (Math.abs(relation) <= tol * Math.max(1, z*z)) angle = "قائم‌الزاویه";
+    else if (relation < 0) angle = "منفرجه‌الزاویه";
+
+    const equal = (u, v) => Math.abs(u-v) <= tol * Math.max(1, Math.abs(u), Math.abs(v));
+    let side = "مختلف‌الاضلاع";
+    if (equal(a,b) && equal(b,c)) side = "متساوی‌الاضلاع";
+    else if (equal(a,b) || equal(b,c) || equal(a,c)) side = "متساوی‌الساقین";
+    return `${side} • ${angle}`;
+  }
+
+  // فرمول بازآرایی‌شده هرون (Kahan) برای مثلث‌های باریک پایدارتر است.
+  function calculateGeometry(a, b, c) {
+    const [x, y, z] = [a,b,c].sort((m,n) => n-m);
+    const scale = z;
+    const X=x/scale, Y=y/scale, Z=1;
+    const factors = [
+      X + (Y + Z),
+      Z - (X - Y),
+      Z + (X - Y),
+      X + (Y - Z)
+    ];
+    const product = factors.reduce((p,v) => p*v, 1);
+    const normalizedArea = 0.25 * Math.sqrt(Math.max(0, product));
+    const area = normalizedArea * scale * scale;
+    const s = (a/2 + b/2 + c/2);
+    const radicand = (s/scale) * (s/scale-a/scale) *
+                     (s/scale-b/scale) * (s/scale-c/scale);
+    return { s, area, normalizedArea, scale, radicand, factors };
+  }
+
+  function simplifyRadical(n) {
+    if (!Number.isSafeInteger(n) || n <= 0 || n > 1e8) return null;
+    let outside = 1, inside = n;
+    for (let k = Math.floor(Math.sqrt(n)); k >= 2; k--) {
+      const square = k*k;
+      if (inside % square === 0) {
+        outside = k;
+        inside = inside / square;
+        break;
+      }
+    }
+    return { outside, inside };
+  }
+
+  function exactAreaText(result) {
+    // فقط رادیکاندهای صحیحِ امن را دقیق ساده می‌کنیم؛ از گرد کردن برای ادعای مقدار دقیق استفاده نمی‌شود.
+    const approxRad = result.area * result.area;
+    const nearest = Math.round(approxRad);
+    const close = Math.abs(approxRad-nearest) <= 1e-10 * Math.max(1, approxRad);
+    const simplified = close ? simplifyRadical(nearest) : null;
+    if (!simplified) return `≈ ${fmt(result.area)}`;
+    if (simplified.inside === 1) return `${fmt(simplified.outside)}`;
+    if (simplified.outside === 1) return `√${persianDigits(simplified.inside)} ≈ ${fmt(result.area)}`;
+    return `${persianDigits(simplified.outside)}√${persianDigits(simplified.inside)} ≈ ${fmt(result.area)}`;
+  }
+
+  function svgElement(tag, attrs, text) {
+    const el = document.createElementNS(SVG_NS, tag);
+    Object.entries(attrs).forEach(([key, value]) => el.setAttribute(key, String(value)));
+    if (text !== undefined) el.textContent = text;
+    return el;
+  }
+
+  function drawTriangle(a,b,c) {
+    const svg = $("triangleSvg");
+    svg.replaceChildren();
+    const scale = Math.max(a,b,c);
+    const A=a/scale, B=b/scale, C=c/scale;
+    // ضلع c در پایین؛ ضلع b در سمت چپ و ضلع a در سمت راست
+    const px = (B*B + C*C - A*A) / (2*C);
+    const py = Math.sqrt(Math.max(0, B*B - px*px));
+    const raw = [{x:0,y:0},{x:C,y:0},{x:px,y:py}];
+    const minX=Math.min(...raw.map(p=>p.x)), maxX=Math.max(...raw.map(p=>p.x));
+    const minY=Math.min(...raw.map(p=>p.y)), maxY=Math.max(...raw.map(p=>p.y));
+    const w=maxX-minX || 1, h=maxY-minY || 1;
+    const padX=48, padY=34, availW=224, availH=152;
+    const factor=Math.min(availW/w, availH/h);
+    const ox=padX+(availW-w*factor)/2-minX*factor;
+    const oy=184-(padY+(availH-h*factor)/2);
+    const pts=raw.map(p=>({x:ox+p.x*factor,y:oy-p.y*factor}));
+    const pointString=pts.map(p=>`${p.x},${p.y}`).join(" ");
+    svg.append(svgElement("polygon",{points:pointString,fill:"#dbeafe",stroke:"#1d4ed8","stroke-width":2.5,"stroke-linejoin":"round"}));
+    pts.forEach(p=>svg.append(svgElement("circle",{cx:p.x,cy:p.y,r:3.5,fill:"#1e3a8a"})));
+    const labels = [
+      {x:(pts[0].x+pts[1].x)/2,y:(pts[0].y+pts[1].y)/2+18,t:`c = ${fmt(c)}`},
+      {x:(pts[0].x+pts[2].x)/2-18,y:(pts[0].y+pts[2].y)/2-5,t:`b = ${fmt(b)}`},
+      {x:(pts[1].x+pts[2].x)/2+18,y:(pts[1].y+pts[2].y)/2-5,t:`a = ${fmt(a)}`}
+    ];
+    labels.forEach(l=>svg.append(svgElement("text",{x:l.x,y:l.y,"text-anchor":"middle","font-size":11,"font-weight":700,fill:"#0f172a"},l.t)));
+  }
+
+  function addStep(number, title, description, lines) {
+    const card=document.createElement("section");
+    card.className="step-card";
+    const head=document.createElement("div"); head.className="step-header";
+    const badge=document.createElement("span"); badge.className="step-badge"; badge.textContent=persianDigits(number);
+    const heading=document.createElement("span"); heading.textContent=title;
+    head.append(badge,heading);
+    const desc=document.createElement("p"); desc.className="step-desc"; desc.textContent=description;
+    card.append(head,desc);
+    lines.forEach((line,i)=>{
+      const div=document.createElement("div");
+      div.className="math-line"+(i===lines.length-1?" highlight":"");
+      div.textContent=line;
+      card.append(div);
+    });
+    $("stepsContainer").append(card);
+  }
+
+  function render(a,b,c,result) {
+    $("summaryS").textContent=`s = ${fmt(result.s)}`;
+    $("summaryArea").textContent=`A = ${exactAreaText(result)}`;
+    $("triangleType").textContent=classify(a,b,c);
+    drawTriangle(a,b,c);
+    $("stepsContainer").replaceChildren();
+
+    const [x,y,z]=[a,b,c].sort((m,n)=>m-n);
+    addStep(1,"بررسی شرط تشکیل مثلث","مجموع طول هر دو ضلع باید از ضلع سوم بزرگ‌تر باشد.",[
+      `${fmt(a)} + ${fmt(b)} > ${fmt(c)}`,
+      `${fmt(a)} + ${fmt(c)} > ${fmt(b)}`,
+      `${fmt(b)} + ${fmt(c)} > ${fmt(a)}`
+    ]);
+    addStep(2,"محاسبه نصف محیط مثلث (s)","سه ضلع را جمع می‌کنیم و حاصل را بر ۲ تقسیم می‌کنیم.",[
+      "s = (a + b + c) ÷ 2",
+      `s = (${fmt(a)} + ${fmt(b)} + ${fmt(c)}) ÷ 2 = ${fmt(result.s)}`
+    ]);
+    addStep(3,"محاسبه تفاضل نصف محیط از هر ضلع","مقدار s را از هر ضلع کم می‌کنیم.",[
+      `s − a = ${fmt(result.s)} − ${fmt(a)} = ${fmt(result.s-a)}`,
+      `s − b = ${fmt(result.s)} − ${fmt(b)} = ${fmt(result.s-b)}`,
+      `s − c = ${fmt(result.s)} − ${fmt(c)} = ${fmt(result.s-c)}`
+    ]);
+    addStep(4,"جایگذاری در فرمول قضیه هرون","مقادیر به‌دست‌آمده را در فرمول مساحت قرار می‌دهیم.",[
+      "A = √[s × (s − a) × (s − b) × (s − c)]",
+      `A ≈ ${fmt(result.area)}`
+    ]);
+    $("resultArea").hidden=false;
+  }
+
+  function calculate() {
+    const values=readSides();
+    const error=validateSides(values);
+    if(error){showError(error);return;}
+    hideError();
+    const [a,b,c]=values;
+    const result=calculateGeometry(a,b,c);
+    if(!Number.isFinite(result.area) || !Number.isFinite(result.s)){
+      showError("نتیجه خارج از محدوده قابل نمایش مرورگر است. لطفاً اعداد کوچک‌تری وارد کنید.");
+      return;
+    }
+    render(a,b,c,result);
+  }
+
+  function clearForm() {
+    fields.forEach(id=>$(id).value="");
+    hideError();
+    $("resultArea").hidden=true;
+    $("triangleSvg").replaceChildren();
+    $("stepsContainer").replaceChildren();
+    $("sideA").focus();
+  }
+
+  $("calculateBtn").addEventListener("click",calculate);
+  $("clearBtn").addEventListener("click",clearForm);
+  document.querySelectorAll("[data-example]").forEach(button=>{
+    button.addEventListener("click",()=>{
+      const values=button.dataset.example.split(",");
+      fields.forEach((id,index)=>$(id).value=values[index]);
+      calculate();
     });
   });
-
-  calculateHeron();
-});
-
-function toPersianDigits(value) {
-  const persianDigits = ['۰', '۱', '۲', '۳', '۴', '۵', '۶', '۷', '۸', '۹'];
-  return String(value).replace(/\d/g, (digit) => persianDigits[Number(digit)]);
-}
-
-function fmt(number) {
-  if (!Number.isFinite(number)) return '—';
-  if (number !== 0 && (Math.abs(number) >= 1e12 || Math.abs(number) < 1e-6)) {
-    return number.toExponential(4).replace(/\.?0+e/, 'e');
-  }
-  return number.toFixed(4).replace(/\.?0+$/, '');
-}
-
-function setExample(a, b, c) {
-  elements.sideA.value = a;
-  elements.sideB.value = b;
-  elements.sideC.value = c;
-  calculateHeron();
-}
-
-function clearForm() {
-  elements.sideA.value = '';
-  elements.sideB.value = '';
-  elements.sideC.value = '';
-  hideError();
-  elements.resultArea.hidden = true;
-  elements.stepsContainer.replaceChildren();
-  elements.triangleSvg.replaceChildren();
-}
-
-function showError(message) {
-  elements.errorBox.textContent = message;
-  elements.errorBox.style.display = 'block';
-  elements.resultArea.hidden = true;
-}
-
-function hideError() {
-  elements.errorBox.textContent = '';
-  elements.errorBox.style.display = 'none';
-}
-
-function getInputValues() {
-  return [elements.sideA, elements.sideB, elements.sideC].map((input) => input.valueAsNumber);
-}
-
-function validateSides(a, b, c) {
-  const sides = [a, b, c];
-
-  if (sides.some((side) => !Number.isFinite(side) || side <= 0)) {
-    return 'لطفاً برای هر سه ضلع عدد مثبت و معتبر وارد کنید.';
-  }
-
-  if (sides.some((side) => side < MIN_SIDE || side > MAX_SIDE)) {
-    return `برای حفظ دقت محاسبات، طول هر ضلع باید بین ${MIN_SIDE} و ${MAX_SIDE} باشد.`;
-  }
-
-  const scale = Math.max(a, b, c);
-  const normalized = sides.map((side) => side / scale).sort((x, y) => x - y);
-  if (normalized[0] + normalized[1] <= normalized[2]) {
-    return [
-      'با این سه عدد مثلث تشکیل نمی‌شود!',
-      'طبق نامساوی مثلثی، مجموع طول هر دو ضلع باید از ضلع سوم بزرگ‌تر باشد:',
-      `${fmt(a)} + ${fmt(b)} = ${fmt(a + b)} ${a + b > c ? '>' : '≤'} ${fmt(c)}`,
-      `${fmt(a)} + ${fmt(c)} = ${fmt(a + c)} ${a + c > b ? '>' : '≤'} ${fmt(b)}`,
-      `${fmt(b)} + ${fmt(c)} = ${fmt(b + c)} ${b + c > a ? '>' : '≤'} ${fmt(a)}`
-    ].join('\n');
-  }
-
-  return null;
-}
-
-/*
- * Factorizes only small safe integer radicands. This avoids the old
- * unbounded O(sqrt(n)) loop for very large numbers.
- */
-function simplifyRadical(value) {
-  if (!Number.isSafeInteger(value) || value <= 0 || value > INTEGER_RADICAND_LIMIT) {
-    return null;
-  }
-
-  let remaining = value;
-  let outside = 1;
-  let inside = 1;
-
-  for (let factor = 2; factor * factor <= remaining; factor += (factor === 2 ? 1 : 2)) {
-    let exponent = 0;
-    while (remaining % factor === 0) {
-      remaining /= factor;
-      exponent += 1;
-    }
-
-    if (exponent >= 2) {
-      outside *= factor ** Math.floor(exponent / 2);
-    }
-    if (exponent % 2 === 1) {
-      inside *= factor;
-    }
-  }
-
-  if (remaining > 1) inside *= remaining;
-  return { outside, inside };
-}
-
-function detectTriangleType(a, b, c) {
-  const sorted = [a, b, c].sort((x, y) => x - y);
-  const scale = sorted[2];
-  const [x, y, z] = sorted.map((side) => side / scale);
-  const largestSquare = z * z;
-  const otherSquares = x * x + y * y;
-  const angleTolerance = RELATIVE_EPSILON * Math.max(largestSquare, otherSquares);
-
-  let angleType = 'مثلث حاده‌الزاویه (تند)';
-  if (Math.abs(otherSquares - largestSquare) <= angleTolerance) {
-    angleType = 'مثلث قائم‌الزاویه';
-  } else if (otherSquares < largestSquare) {
-    angleType = 'مثلث منفرجه‌الزاویه (باز)';
-  }
-
-  const sideTolerance = RELATIVE_EPSILON * scale;
-  let sideType = 'مختلف‌الاضلاع';
-  if (Math.max(Math.abs(a - b), Math.abs(b - c), Math.abs(a - c)) <= sideTolerance) {
-    sideType = 'متساوی‌الاضلاع';
-  } else if (
-    Math.abs(a - b) <= sideTolerance ||
-    Math.abs(b - c) <= sideTolerance ||
-    Math.abs(a - c) <= sideTolerance
-  ) {
-    sideType = 'متساوی‌الساقین';
-  }
-
-  return `${sideType} • ${angleType}`;
-}
-
-function createSvgElement(tag, attributes = {}, textContent = '') {
-  const element = document.createElementNS(SVG_NS, tag);
-  Object.entries(attributes).forEach(([name, value]) => element.setAttribute(name, String(value)));
-  if (textContent) element.textContent = textContent;
-  return element;
-}
-
-function drawTriangle(a, b, c) {
-  const svg = elements.triangleSvg;
-  svg.replaceChildren();
-
-  // Normalize first to prevent overflow for large side lengths.
-  const scaleSide = Math.max(a, b, c);
-  const an = a / scaleSide;
-  const bn = b / scaleSide;
-  const cn = c / scaleSide;
-
-  // A=(0,0), B=(c,0), AC=b, BC=a.
-  const xC = (bn * bn + cn * cn - an * an) / (2 * cn);
-  const ySquared = Math.max(0, bn * bn - xC * xC);
-  const yC = Math.sqrt(ySquared);
-
-  const minX = Math.min(0, cn, xC);
-  const maxX = Math.max(0, cn, xC);
-  const width = maxX - minX;
-  const height = yC;
-
-  if (!(width > 0) || !(height > 0) || !Number.isFinite(width + height)) {
-    svg.appendChild(createSvgElement('text', {
-      x: 160, y: 112, 'text-anchor': 'middle', 'font-size': 13, fill: '#475569'
-    }, 'نمایش شکل برای این اعداد ممکن نیست'));
-    return;
-  }
-
-  const padX = 55;
-  const padY = 40;
-  const availableWidth = 320 - padX * 2;
-  const availableHeight = 220 - padY * 2;
-  const drawingScale = Math.min(availableWidth / width, availableHeight / height);
-
-  const offsetX = padX + (availableWidth - width * drawingScale) / 2 - minX * drawingScale;
-  const offsetY = 220 - padY - (availableHeight - height * drawingScale) / 2;
-
-  const pointA = { x: offsetX, y: offsetY };
-  const pointB = { x: cn * drawingScale + offsetX, y: offsetY };
-  const pointC = { x: xC * drawingScale + offsetX, y: offsetY - yC * drawingScale };
-
-  const midC = { x: (pointA.x + pointB.x) / 2, y: (pointA.y + pointB.y) / 2 + 18 };
-  const midB = { x: (pointA.x + pointC.x) / 2 - 18, y: (pointA.y + pointC.y) / 2 - 4 };
-  const midA = { x: (pointB.x + pointC.x) / 2 + 18, y: (pointB.y + pointC.y) / 2 - 4 };
-
-  svg.appendChild(createSvgElement('polygon', {
-    points: `${pointA.x},${pointA.y} ${pointB.x},${pointB.y} ${pointC.x},${pointC.y}`,
-    fill: '#dbeafe',
-    stroke: '#1d4ed8',
-    'stroke-width': 2.5,
-    'stroke-linejoin': 'round'
+  fields.forEach(id=>$(id).addEventListener("keydown",event=>{
+    if(event.key==="Enter") calculate();
   }));
-
-  [pointA, pointB, pointC].forEach((point) => {
-    svg.appendChild(createSvgElement('circle', {
-      cx: point.x, cy: point.y, r: 3.5, fill: '#1e3a8a'
-    }));
-  });
-
-  [
-    { point: midC, text: `c = ${fmt(c)}` },
-    { point: midB, text: `b = ${fmt(b)}` },
-    { point: midA, text: `a = ${fmt(a)}` }
-  ].forEach(({ point, text }) => {
-    svg.appendChild(createSvgElement('text', {
-      x: point.x, y: point.y, 'text-anchor': 'middle',
-      'font-size': 12, 'font-weight': 700, fill: '#0f172a'
-    }, text));
-  });
-}
-
-function appendStep(container, number, title, description, mathLines) {
-  const card = document.createElement('div');
-  card.className = 'step-card';
-
-  const header = document.createElement('div');
-  header.className = 'step-header';
-
-  const badge = document.createElement('span');
-  badge.className = 'step-badge';
-  badge.textContent = toPersianDigits(number);
-
-  const heading = document.createElement('span');
-  heading.textContent = title;
-  header.append(badge, heading);
-
-  const desc = document.createElement('div');
-  desc.className = 'step-desc';
-  desc.textContent = description;
-
-  card.append(header, desc);
-
-  mathLines.forEach((line) => {
-    const math = document.createElement('div');
-    math.className = line.highlight ? 'math-line highlight' : 'math-line';
-    math.textContent = line.text;
-    card.appendChild(math);
-  });
-
-  container.appendChild(card);
-}
-
-function buildSteps({ a, b, c, s, sa, sb, sc, radicand, area, simplified }) {
-  const container = elements.stepsContainer;
-  container.replaceChildren();
-
-  appendStep(container, 1, 'بررسی شرط تشکیل مثلث (نامساوی مثلثی)',
-    'ابتدا مطمئن می‌شویم که مجموع طول هر دو ضلع از ضلع سوم بزرگ‌تر است:',
-    [
-      { text: `${fmt(a)} + ${fmt(b)} = ${fmt(a + b)} > ${fmt(c)}` },
-      { text: `${fmt(a)} + ${fmt(c)} = ${fmt(a + c)} > ${fmt(b)}` },
-      { text: `${fmt(b)} + ${fmt(c)} = ${fmt(b + c)} > ${fmt(a)}` }
-    ]);
-
-  appendStep(container, 2, 'محاسبه نصف محیط مثلث (s)',
-    'هر سه ضلع را با هم جمع می‌کنیم و بر ۲ تقسیم می‌کنیم تا مقدار s به دست آید:',
-    [
-      { text: 's = (a + b + c) ÷ 2' },
-      { text: `s = (${fmt(a)} + ${fmt(b)} + ${fmt(c)}) ÷ 2 = ${fmt(a + b + c)} ÷ 2 = ${fmt(s)}` }
-    ]);
-
-  appendStep(container, 3, 'محاسبه تفاضل نصف محیط از هر ضلع',
-    `مقدار s = ${toPersianDigits(fmt(s))} را منهای تک‌تک ضلع‌ها می‌کنیم:`,
-    [
-      { text: `(s - a) = ${fmt(s)} - ${fmt(a)} = ${fmt(sa)}` },
-      { text: `(s - b) = ${fmt(s)} - ${fmt(b)} = ${fmt(sb)}` },
-      { text: `(s - c) = ${fmt(s)} - ${fmt(c)} = ${fmt(sc)}` }
-    ]);
-
-  const radicalLines = [
-    { text: 'A = √( s × (s - a) × (s - b) × (s - c) )' },
-    { text: `A = √( ${fmt(s)} × ${fmt(sa)} × ${fmt(sb)} × ${fmt(sc)} )` },
-    { text: `A = √( ${fmt(radicand)} )` }
-  ];
-
-  if (simplified && simplified.inside === 1) {
-    radicalLines.push({ text: `A = ${simplified.outside}  (مساحت دقیق)`, highlight: true });
-  } else if (simplified && simplified.outside > 1) {
-    radicalLines.push({
-      text: `A = √( ${simplified.outside}² × ${simplified.inside} ) = ${simplified.outside}√${simplified.inside}`
-    });
-    radicalLines.push({
-      text: `A = ${simplified.outside}√${simplified.inside} ≈ ${fmt(area)}`,
-      highlight: true
-    });
-  } else {
-    radicalLines.push({ text: `A ≈ ${fmt(area)}`, highlight: true });
-  }
-
-  appendStep(container, 4, 'جایگذاری اعداد در فرمول قضیه هرون و محاسبه مساحت',
-    'حالا عدد s و سه عدد مرحله قبل را داخل رادیکال جایگذاری و ضرب می‌کنیم:',
-    radicalLines);
-}
-
-function calculateHeron() {
-  const [a, b, c] = getInputValues();
-  const error = validateSides(a, b, c);
-
-  if (error) {
-    showError(error);
-    return;
-  }
-
-  const scale = Math.max(a, b, c);
-  const an = a / scale;
-  const bn = b / scale;
-  const cn = c / scale;
-  const normalizedS = (an + bn + cn) / 2;
-  const s = scale * normalizedS;
-  const sa = s - a;
-  const sb = s - b;
-  const sc = s - c;
-
-  // Kahan's rearrangement of Heron's formula is more stable for thin triangles.
-  const sorted = [an, bn, cn].sort((x, y) => y - x);
-  const [x, y, z] = sorted;
-  const normalizedRadicand = (x + (y + z)) * (z - (x - y)) *
-    (z + (x - y)) * (x + (y - z)) / 16;
-  const normalizedArea = Math.sqrt(Math.max(0, normalizedRadicand));
-  const area = (scale * normalizedArea) * scale;
-  const radicand = normalizedRadicand * scale * scale * scale * scale;
-
-  if (!Number.isFinite(s) || !Number.isFinite(area) || area <= 0 || !Number.isFinite(radicand)) {
-    showError('این اعداد خارج از محدوده دقت محاسبات مرورگر هستند. لطفاً ضلع‌های کوچک‌تر و متناسب‌تری وارد کنید.');
-    return;
-  }
-
-  hideError();
-  elements.resultArea.hidden = false;
-
-  // Exact radical simplification is attempted only when the radicand is
-  // demonstrably close to a safe integer and small enough to factor quickly.
-  const nearestInteger = Math.round(radicand);
-  const integerTolerance = Number.EPSILON * Math.max(1, Math.abs(radicand)) * 16;
-  const isNearInteger = Math.abs(radicand - nearestInteger) <= integerTolerance;
-  const simplified = isNearInteger && nearestInteger <= INTEGER_RADICAND_LIMIT
-    ? simplifyRadical(nearestInteger)
-    : null;
-
-  let exactText;
-  if (simplified && simplified.inside === 1) {
-    exactText = fmt(simplified.outside);
-  } else if (simplified && simplified.outside > 1) {
-    exactText = `${simplified.outside}√${simplified.inside} ≈ ${fmt(area)}`;
-  } else {
-    exactText = `≈ ${fmt(area)}`;
-  }
-
-  elements.summaryS.textContent = `s = ${fmt(s)}`;
-  elements.summaryArea.textContent = `A = ${exactText}`;
-  elements.triangleType.textContent = detectTriangleType(a, b, c);
-
-  drawTriangle(a, b, c);
-  buildSteps({ a, b, c, s, sa, sb, sc, radicand, area, simplified });
-}
+  calculate();
+})();
